@@ -23,6 +23,24 @@ use crate::protocols::stream::{
 
 use tls_parser::*;
 
+#[cfg(all(feature = "client_hello_done", feature = "server_hello_done"))]
+compile_error!(
+    "features `client_hello_done` and `server_hello_done` are mutually exclusive: the first \
+     finishes every session before its ServerHello"
+);
+
+/// The `random` of a HelloRetryRequest, which is a ServerHello carrying this value: SHA-256 of
+/// "HelloRetryRequest" (RFC 8446 §4.1.3).
+const HELLO_RETRY_REQUEST_RANDOM: [u8; 32] = [
+    0xcf, 0x21, 0xad, 0x74, 0xe5, 0x9a, 0x61, 0x11, 0xbe, 0x1d, 0x8c, 0x02, 0x1e, 0x65, 0xb8, 0x91,
+    0xc2, 0xa2, 0x11, 0x16, 0x7a, 0xbb, 0x8c, 0x5e, 0x07, 0x9e, 0x09, 0xe2, 0xc8, 0xa8, 0x33, 0x9c,
+];
+
+/// Whether a ServerHello is a HelloRetryRequest.
+fn is_hello_retry_request(content: &TlsServerHelloContents) -> bool {
+    content.random == HELLO_RETRY_REQUEST_RANDOM
+}
+
 /// Parses a single TLS handshake per connection.
 #[derive(Debug)]
 pub struct TlsParser {
@@ -107,6 +125,8 @@ impl Tls {
         Tls {
             client_hello: None,
             server_hello: None,
+            hello_retry_request: None,
+            second_client_hello: None,
             server_certificates: vec![],
             client_certificates: vec![],
             server_key_exchange: None,
@@ -115,6 +135,7 @@ impl Tls {
             raw_data_len: 0,
             raw_data_overflow: false,
             state: TlsState::None,
+            state_before_hello_retry: None,
             client_first_record_parsed: false,
             tcp_buffer: [vec![], vec![]],
             record_buffer: [vec![], vec![]],
@@ -125,6 +146,18 @@ impl Tls {
     /// extension block does not parse completely: such a ClientHello is truncated or was
     /// completed with bytes that do not belong to it.
     pub(crate) fn parse_handshake_clienthello(&mut self, content: &TlsClientHelloContents) -> bool {
+        self.client_hello = Self::parse_client_hello(content);
+        self.client_hello.is_some()
+    }
+
+    /// Parse the client's second ClientHello, sent in answer to a HelloRetryRequest.
+    fn parse_handshake_second_clienthello(&mut self, content: &TlsClientHelloContents) {
+        self.second_client_hello = Self::parse_client_hello(content);
+    }
+
+    /// A ClientHello message, or `None` if its extension block does not parse completely (see
+    /// `parse_handshake_clienthello`).
+    fn parse_client_hello(content: &TlsClientHelloContents) -> Option<ClientHello> {
         let mut client_hello = ClientHello {
             version: content.version,
             random: content.random.to_vec(),
@@ -145,7 +178,7 @@ impl Tls {
                 // rest unparsed
                 if !rem.is_empty() {
                     log::debug!("ClientHello extensions not entirely parsed, ignoring it");
-                    return false;
+                    return None;
                 }
                 for extension in ext_lst {
                     client_hello
@@ -226,11 +259,10 @@ impl Tls {
                     "Could not parse ClientHello extensions, ignoring it: {:?}",
                     e
                 );
-                return false;
+                return None;
             }
         };
-        self.client_hello = Some(client_hello);
-        true
+        Some(client_hello)
     }
 
     /// Parse a ServerHello message.
@@ -292,6 +324,54 @@ impl Tls {
             e => log::debug!("Could not parse extensions: {:?}", e),
         };
         self.server_hello = Some(server_hello);
+    }
+
+    /// Parse a HelloRetryRequest (a ServerHello whose `random` is `HELLO_RETRY_REQUEST_RANDOM`).
+    ///
+    /// Its key_share extension holds only the selected group (RFC 8446 §4.2.8), which tls-parser
+    /// does not parse (it expects a ServerHello's full KeyShareEntry, and stops at the
+    /// extension), so the extensions are read here.
+    fn parse_handshake_helloretryrequest(&mut self, content: &TlsServerHelloContents) {
+        let mut hello_retry_request = ServerHello {
+            version: content.version,
+            random: content.random.to_vec(),
+            session_id: match content.session_id {
+                Some(v) => v.to_vec(),
+                None => vec![],
+            },
+            cipher_suite: content.cipher,
+            compression_alg: content.compression,
+            ..ServerHello::default()
+        };
+        let mut ext = content.ext.unwrap_or(b"");
+        while ext.len() >= 4 {
+            let ext_type = u16::from_be_bytes([ext[0], ext[1]]);
+            let ext_len = u16::from_be_bytes([ext[2], ext[3]]) as usize;
+            let Some(data) = ext.get(4..4 + ext_len) else {
+                log::debug!("HelloRetryRequest extension runs past the message");
+                break;
+            };
+            hello_retry_request
+                .extension_list
+                .push(TlsExtensionType(ext_type));
+            match (ext_type, data) {
+                // key_share
+                (51, &[hi, lo]) => {
+                    hello_retry_request.key_share = Some(KeyShareEntry {
+                        group: NamedGroup(u16::from_be_bytes([hi, lo])),
+                        kx_data: vec![],
+                    });
+                }
+                // supported_versions
+                (43, &[hi, lo]) => {
+                    hello_retry_request.selected_version =
+                        Some(TlsVersion(u16::from_be_bytes([hi, lo])));
+                }
+                _ => (),
+            }
+            ext = &ext[4 + ext_len..];
+        }
+        self.hello_retry_request = Some(hello_retry_request);
     }
 
     /// Parse a Certificate message.
@@ -407,18 +487,53 @@ impl Tls {
             return ParseResult::Done(0);
         }
 
-        // update state machine
-        match tls_state_transition(self.state, msg, direction) {
-            Ok(s) => self.state = s,
-            Err(_) => {
-                self.state = TlsState::Invalid;
+        // update state machine. It predates TLS 1.3, and would take the (middlebox
+        // compatibility) ChangeCipherSpec a server sends after its HelloRetryRequest for the
+        // start of encryption, ending the parse before the ServerHello. So it is paused from the
+        // HelloRetryRequest, through that ChangeCipherSpec and the client's second ClientHello,
+        // until the ServerHello, which it then sees as the answer to the first ClientHello.
+        let server_hello_retry = match *msg {
+            TlsMessage::Handshake(TlsMessageHandshake::ServerHello(ref content)) if !direction => {
+                Some(is_hello_retry_request(content))
             }
+            _ => None,
         };
+        let transition = match (self.state_before_hello_retry, server_hello_retry) {
+            (None, Some(true)) => {
+                self.state_before_hello_retry = Some(self.state);
+                false
+            }
+            (Some(state), Some(false)) => {
+                self.state_before_hello_retry = None;
+                self.state = state;
+                true
+            }
+            (Some(_), _) => false,
+            (None, _) => true,
+        };
+        if transition {
+            match tls_state_transition(self.state, msg, direction) {
+                Ok(s) => self.state = s,
+                Err(_) => {
+                    self.state = TlsState::Invalid;
+                }
+            };
+        }
         log::trace!("TLS new state: {:?}", self.state);
 
         // extract variables
         match *msg {
             TlsMessage::Handshake(ref m) => match *m {
+                // The client's answer to a HelloRetryRequest: kept apart from its first
+                // ClientHello, and only after one was parsed
+                TlsMessageHandshake::ClientHello(ref content)
+                    if direction
+                        && self.hello_retry_request.is_some()
+                        && self.client_hello.is_some()
+                        && self.second_client_hello.is_none() =>
+                {
+                    self.parse_handshake_second_clienthello(content);
+                }
                 // Keep only the client's first ClientHello, the first record of its TCP stream:
                 // one parsed from server bytes is not the client's, and a later one (after a
                 // HelloRetryRequest) must neither replace the first nor stand in for it when the
@@ -436,7 +551,20 @@ impl Tls {
                     }
                 }
                 TlsMessageHandshake::ServerHello(ref content) => {
-                    self.parse_handshake_serverhello(content);
+                    if is_hello_retry_request(content) {
+                        // The ServerHello answers the client's second ClientHello
+                        if !direction && self.hello_retry_request.is_none() {
+                            self.parse_handshake_helloretryrequest(content);
+                        }
+                    } else {
+                        self.parse_handshake_serverhello(content);
+                        // Server's ServerHello parsed: deliver now and drop the
+                        // per-connection parser state
+                        #[cfg(feature = "server_hello_done")]
+                        if !direction {
+                            return ParseResult::Done(0);
+                        }
+                    }
                     // The server answered a ClientHello that was not parsed (part of it was
                     // missed or it was rejected), so none will come: stop rather than keep
                     // tracking the connection, whose missing client bytes would leave every
@@ -804,8 +932,11 @@ mod tests {
     fn server_bytes_before_second_segment_are_not_spliced() {
         // Only transcripts whose server replied with a handshake: a server alert that
         // arrives before the ClientHello is complete ends parsing without one. With
-        // client_hello_done, so does the server's ServerHello.
-        let want_none = cfg!(feature = "client_hello_done");
+        // client_hello_done or server_hello_done, so does the server's ServerHello.
+        let want_none = cfg!(any(
+            feature = "client_hello_done",
+            feature = "server_hello_done"
+        ));
         for t in corpus().iter().filter(|t| t.server.first() == Some(&0x16)) {
             let want = if want_none { fields(&None) } else { intact(t) };
             let ch = t.client_hello();
@@ -819,7 +950,7 @@ mod tests {
         }
     }
 
-    #[cfg(feature = "client_hello_done")]
+    #[cfg(any(feature = "client_hello_done", feature = "server_hello_done"))]
     #[test]
     fn server_hello_before_client_hello_ends_parsing() {
         // Segment 2 of the ClientHello was not captured, but the server answered it
@@ -893,6 +1024,10 @@ mod tests {
             ] {
                 let tls = deliver(&payloads);
                 assert_eq!(fields(&tls.client_hello), want, "{}: {}", t.name, case);
+                // Without the HelloRetryRequest, the second ClientHello is not one
+                if case != "both sides" {
+                    assert!(tls.second_client_hello.is_none(), "{}: {}", t.name, case);
+                }
             }
         }
     }
@@ -925,7 +1060,129 @@ mod tests {
         assert_eq!(fields(&tls.client_hello), intact(&t));
     }
 
+    /// A byte stream cut into its TLS records (the last one possibly incomplete).
+    fn records(mut data: &[u8]) -> Vec<&[u8]> {
+        let mut records = vec![];
+        while data.len() >= 5 {
+            let len = (5 + u16::from_be_bytes([data[3], data[4]]) as usize).min(data.len());
+            let (record, rest) = data.split_at(len);
+            records.push(record);
+            data = rest;
+        }
+        records
+    }
+
+    /// Index of the record holding the server's (final) ServerHello: its first handshake record
+    /// after a HelloRetryRequest's, if any.
+    fn server_hello_record(server: &[&[u8]], hello_retry: bool) -> usize {
+        let mut handshakes = (0..server.len()).filter(|&i| server[i][0] == 0x16);
+        if hello_retry {
+            handshakes.next();
+        }
+        handshakes.next().unwrap()
+    }
+
     #[cfg(not(feature = "client_hello_done"))]
+    #[test]
+    fn server_hello_key_share_answers_the_client_hello() {
+        for t in corpus().iter().filter(|t| t.server.first() == Some(&0x16)) {
+            let mut payloads = segments(true, t.client_hello());
+            payloads.extend(segments(false, &t.server));
+            let tls = deliver(&payloads);
+            let ch = tls.client_hello.as_ref().unwrap();
+            let sh = tls.server_hello.as_ref().expect(&t.name);
+            assert!(tls.hello_retry_request.is_none(), "{}", t.name);
+            assert_ne!(sh.random, HELLO_RETRY_REQUEST_RANDOM, "{}", t.name);
+            if sh.selected_version == Some(TlsVersion::Tls13) {
+                let group = sh.key_share.as_ref().expect(&t.name).group;
+                assert!(ch.key_shares.iter().any(|k| k.group == group), "{}", t.name);
+            } else {
+                assert!(sh.key_share.is_none(), "{}", t.name);
+            }
+        }
+    }
+
+    #[cfg(not(feature = "client_hello_done"))]
+    #[test]
+    fn hello_retry_request_is_kept_apart_from_the_server_hello() {
+        for t in corpus_hrr() {
+            // In wire order: ClientHello 1; HelloRetryRequest (and CCS); CCS and ClientHello 2;
+            // ServerHello and the rest of the server's flight
+            let server = records(&t.server);
+            let sh = server_hello_record(&server, true);
+            let mut payloads = segments(true, t.client_hello());
+            payloads.extend(server[..sh].iter().map(|&r| (false, r)));
+            payloads.extend(segments(true, t.client_rest()));
+            payloads.extend(server[sh..].iter().map(|&r| (false, r)));
+            let tls = deliver(&payloads);
+
+            let ch = tls.client_hello.as_ref().unwrap();
+            let hrr = tls.hello_retry_request.as_ref().expect(&t.name);
+            assert_eq!(hrr.random, HELLO_RETRY_REQUEST_RANDOM, "{}", t.name);
+            assert_eq!(hrr.selected_version, Some(TlsVersion::Tls13), "{}", t.name);
+            assert!(hrr.extension_list.contains(&TlsExtensionType::KeyShare));
+            let group = hrr.key_share.as_ref().expect(&t.name).group;
+            // The server asked for a group the client supports but sent no key share for ...
+            assert!(ch.supported_groups.contains(&group), "{}", t.name);
+            assert!(
+                !ch.key_shares.iter().any(|k| k.group == group),
+                "{}",
+                t.name
+            );
+            // ... which the client's second ClientHello sends, kept apart from its first ...
+            let second = tls.second_client_hello.as_ref().expect(&t.name);
+            assert_eq!(second.random, ch.random, "{}", t.name);
+            let client_share = second.key_shares.iter().find(|k| k.group == group);
+            assert!(
+                client_share.is_some_and(|k| !k.kx_data.is_empty()),
+                "{}",
+                t.name
+            );
+            // ... and its ServerHello holds a key share for that group
+            let sh = tls.server_hello.as_ref().expect(&t.name);
+            assert_ne!(sh.random, HELLO_RETRY_REQUEST_RANDOM, "{}", t.name);
+            assert_eq!(sh.selected_version, Some(TlsVersion::Tls13), "{}", t.name);
+            let key_share = sh.key_share.as_ref().expect(&t.name);
+            assert_eq!(key_share.group, group, "{}", t.name);
+            assert!(!key_share.kx_data.is_empty(), "{}", t.name);
+        }
+    }
+
+    #[cfg(feature = "server_hello_done")]
+    #[test]
+    fn server_hello_done_finishes_at_the_server_hello() {
+        for t in corpus().iter().filter(|t| t.server.first() == Some(&0x16)) {
+            let mut tls = Tls::new();
+            let ch = tls.parse_tcp_level(t.client_hello(), true);
+            assert_eq!(ch, ParseResult::Continue(0), "{}", t.name);
+            let server = records(&t.server);
+            let sh = tls.parse_tcp_level(server[0], false);
+            assert_eq!(sh, ParseResult::Done(0), "{}", t.name);
+            assert!(tls.client_hello.is_some() && tls.server_hello.is_some());
+        }
+        for t in corpus_hrr() {
+            let mut tls = Tls::new();
+            let ch = tls.parse_tcp_level(t.client_hello(), true);
+            assert_eq!(ch, ParseResult::Continue(0), "{}", t.name);
+            let server = records(&t.server);
+            let sh = server_hello_record(&server, true);
+            // Neither the HelloRetryRequest and the CCS after it, nor the client's CCS and
+            // second ClientHello finish the session ...
+            for &record in &server[..sh] {
+                let hrr = tls.parse_tcp_level(record, false);
+                assert_eq!(hrr, ParseResult::Continue(0), "{}", t.name);
+            }
+            let rest = tls.parse_tcp_level(t.client_rest(), true);
+            assert_eq!(rest, ParseResult::Continue(0), "{}", t.name);
+            assert!(tls.hello_retry_request.is_some() && tls.server_hello.is_none());
+            // ... the ServerHello does
+            let done = tls.parse_tcp_level(server[sh], false);
+            assert_eq!(done, ParseResult::Done(0), "{}", t.name);
+            assert!(tls.server_hello.is_some(), "{}", t.name);
+        }
+    }
+
+    #[cfg(not(any(feature = "client_hello_done", feature = "server_hello_done")))]
     #[test]
     fn both_sides_reassemble_records_independently() {
         // Each side's first record is split, and the other side's bytes arrive in between

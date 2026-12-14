@@ -309,11 +309,25 @@ impl QuicPacket {
                         QuicPacket::access_data(data, offset, offset + packet_len_len)?;
                     packet_len = Some(QuicPacket::slice_to_u64(packet_len_bytes)?);
                     offset += packet_len_len;
+                    // The Initial keys derive from the Destination Connection ID of the client's
+                    // Initial (RFC 9001 §5.2). A client may send its Initials to another one
+                    // before the server answers (Chrome retransmits its ClientHello so), and the
+                    // server answers with the keys of the one it got, so the keys follow the
+                    // client's ID until a server Initial has been decrypted. After that, the
+                    // client sends to the server's connection ID with the same keys.
+                    if dir
+                        && !conn.server_initial_decrypted
+                        && conn.initial_dcid.as_deref() != Some(dcid_bytes)
+                    {
+                        conn.client_opener = None;
+                        conn.server_opener = None;
+                    }
                     if conn.client_opener.is_none() {
                         // Derive initial keys
                         let [client_opener, server_opener] = calc_init_keys(dcid_bytes, version)?;
                         conn.client_opener = Some(client_opener);
                         conn.server_opener = Some(server_opener);
+                        conn.initial_dcid = Some(dcid_bytes.to_vec());
                     }
                     // Calculate HP
                     let sample_len = conn.client_opener.as_ref().unwrap().sample_len();
@@ -383,6 +397,7 @@ impl QuicPacket {
                                 &mut encrypted_payload,
                                 tag,
                             )?);
+                        conn.server_initial_decrypted = true;
                     }
                 }
                 LongHeaderPacketType::ZeroRTT | LongHeaderPacketType::Handshake => {
@@ -426,33 +441,67 @@ impl QuicPacket {
                     let retry_tag_bytes = QuicPacket::access_data(data, offset, offset + 16)?;
                     retry_tag = Some(QuicPacket::vec_u8_to_hex_string(retry_tag_bytes));
                     offset += 16;
+                    // The client answers a server's Retry with Initial packets to the
+                    // connection ID the Retry chose, whose Initial keys (both directions')
+                    // derive from that ID (RFC 9001 §5.2), so they are derived again from the
+                    // client's next Initial. Its CRYPTO stream starts over.
+                    if !dir {
+                        conn.client_opener = None;
+                        conn.server_opener = None;
+                        conn.client_map.clear();
+                        conn.client_buffer.clear();
+                        conn.client_crypto_offset = 0;
+                    }
                 }
             }
 
             let mut frames: Option<Vec<QuicFrame>> = None;
             // Grab the proper buffer for CRYPTO frame data
-            let (crypto_map, crypto_buffer): (&mut BTreeMap<usize, Vec<u8>>, &mut Vec<u8>) = if dir {
-                (&mut conn.client_map, &mut conn.client_buffer)
+            let (crypto_map, crypto_buffer, crypto_offset) = if dir {
+                (
+                    &mut conn.client_map,
+                    &mut conn.client_buffer,
+                    &mut conn.client_crypto_offset,
+                )
             } else {
-                (&mut conn.server_map, &mut conn.server_buffer)
+                (
+                    &mut conn.server_map,
+                    &mut conn.server_buffer,
+                    &mut conn.server_crypto_offset,
+                )
             };
             // If decrypted payload is not None, parse the frames
             if let Some(frame_bytes) = decrypted_payload {
                 // Get frames and reassembled CRYPTO data
-                // Pass the buffer's current length as starting offset for CRYPTO frames
-                let q_frames =
-                    QuicFrame::parse_frames(&frame_bytes, crypto_map)?;
+                let q_frames = QuicFrame::parse_frames(&frame_bytes, crypto_map)?;
                 frames = Some(q_frames);
                 if !crypto_map.is_empty() {
                     // Reassemble CRYPTO frames into a single buffer
-                    reassemble_crypto(crypto_map, crypto_buffer);
-                    // Attempt to parse CRYPTO buffer
-                    // clear on success
-                    if let Ok((_, msg)) = parse_tls_message_handshake(crypto_buffer)
-                    {
-                        conn.tls.parse_message_level(&msg, dir);
-                        crypto_buffer.clear();
-                        crypto_map.clear();
+                    reassemble_crypto(crypto_map, crypto_buffer, *crypto_offset);
+                    // Parse each complete handshake message in the buffer. The stream goes on
+                    // after one (a HelloRetryRequest is followed by the ServerHello), so the
+                    // bytes parsed are dropped from the buffer and counted in the offset.
+                    loop {
+                        let parsed = match parse_tls_message_handshake(crypto_buffer) {
+                            Ok((rem, msg)) => {
+                                // A client's first ClientHello starts its stream: one after a
+                                // HelloRetryRequest must not stand in for a first one that
+                                // failed to parse, but is parsed as its second ClientHello
+                                if !dir
+                                    || *crypto_offset == 0
+                                    || conn.tls.hello_retry_request.is_some()
+                                {
+                                    conn.tls.parse_message_level(&msg, dir);
+                                }
+                                crypto_buffer.len() - rem.len()
+                            }
+                            Err(_) => break,
+                        };
+                        crypto_buffer.drain(..parsed);
+                        *crypto_offset += parsed;
+                        if crypto_buffer.is_empty() {
+                            break;
+                        }
                     }
                 }
             }
@@ -525,13 +574,18 @@ impl QuicPacket {
 }
 
 /// Move the in-order CRYPTO fragments from `crypto_map` onto the end of
-/// `crypto_buffer`. Fragments that only repeat data already in the buffer
-/// (retransmissions of consumed offsets) are dropped, and a fragment that
+/// `crypto_buffer`, which holds the stream from offset `consumed` on (the bytes
+/// before it were parsed and dropped). Fragments that only repeat data already
+/// in the buffer or consumed (retransmissions) are dropped, and a fragment that
 /// overlaps the tail of the buffer contributes only its new bytes; otherwise a
 /// retransmitted first fragment would sit at the head of the map forever and
 /// block every fragment queued behind it.
-fn reassemble_crypto(crypto_map: &mut BTreeMap<usize, Vec<u8>>, crypto_buffer: &mut Vec<u8>) {
-    let mut expected_offset = crypto_buffer.len();
+fn reassemble_crypto(
+    crypto_map: &mut BTreeMap<usize, Vec<u8>>,
+    crypto_buffer: &mut Vec<u8>,
+    consumed: usize,
+) {
+    let mut expected_offset = consumed + crypto_buffer.len();
     let mut to_remove = Vec::new();
     for (crypto_offset, crypto_data) in crypto_map.iter() {
         let end = *crypto_offset + crypto_data.len();
@@ -567,10 +621,14 @@ impl QuicConn {
             tls: Tls::new(),
             client_opener: None,
             server_opener: None,
+            initial_dcid: None,
+            server_initial_decrypted: false,
             client_map: BTreeMap::new(),
             client_buffer: Vec::new(),
+            client_crypto_offset: 0,
             server_map: BTreeMap::new(),
             server_buffer: Vec::new(),
+            server_crypto_offset: 0,
         }
     }
 
@@ -607,6 +665,12 @@ impl QuicConn {
             .as_ref()
             .is_some_and(|ch| ch.quic_transport_parameters.is_some())
         {
+            return ParseResult::Done(0);
+        }
+        // Server's ServerHello parsed: deliver now and drop the per-connection
+        // parser state
+        #[cfg(feature = "server_hello_done")]
+        if self.tls.server_hello.is_some() {
             return ParseResult::Done(0);
         }
         // Bound memory: deliver whatever was collected. The subscriber ignores
@@ -693,7 +757,7 @@ mod tests {
         let mut map = BTreeMap::new();
         map.insert(0, vec![1; 1180]); // retransmission of the consumed fragment
         map.insert(1180, vec![2; 520]); // the fragment that was missing
-        reassemble_crypto(&mut map, &mut buffer);
+        reassemble_crypto(&mut map, &mut buffer, 0);
         assert_eq!(buffer.len(), 1700);
         assert!(map.is_empty());
 
@@ -701,7 +765,7 @@ mod tests {
         let mut buffer: Vec<u8> = vec![1; 1000];
         let mut map = BTreeMap::new();
         map.insert(800, [vec![1; 200], vec![3; 100]].concat());
-        reassemble_crypto(&mut map, &mut buffer);
+        reassemble_crypto(&mut map, &mut buffer, 0);
         assert_eq!(buffer.len(), 1100);
         assert_eq!(&buffer[1000..], &[3u8; 100][..]);
 
@@ -709,8 +773,25 @@ mod tests {
         let mut buffer: Vec<u8> = vec![1; 100];
         let mut map = BTreeMap::new();
         map.insert(200, vec![4; 50]);
-        reassemble_crypto(&mut map, &mut buffer);
+        reassemble_crypto(&mut map, &mut buffer, 0);
         assert_eq!(buffer.len(), 100);
         assert_eq!(map.len(), 1);
+    }
+
+    #[test]
+    fn crypto_stream_continues_after_a_parsed_message() {
+        // A 120-byte HelloRetryRequest was parsed and dropped from the buffer; the ServerHello
+        // starts at stream offset 120, and arrives in two fragments out of order
+        let mut buffer: Vec<u8> = vec![];
+        let mut map = BTreeMap::new();
+        map.insert(1300, vec![6; 40]);
+        map.insert(0, vec![1; 120]); // retransmission of the parsed message
+        reassemble_crypto(&mut map, &mut buffer, 120);
+        assert!(buffer.is_empty());
+        assert_eq!(map.len(), 1);
+        map.insert(120, vec![5; 1180]);
+        reassemble_crypto(&mut map, &mut buffer, 120);
+        assert_eq!(buffer, [vec![5; 1180], vec![6; 40]].concat());
+        assert!(map.is_empty());
     }
 }

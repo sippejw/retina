@@ -75,6 +75,14 @@ pub struct QuicConn {
     // Crypto needed to decrypt initial packets sent by server
     pub server_opener: Option<Open>,
 
+    // The Destination Connection ID the openers were derived from
+    #[serde(skip_serializing)]
+    pub initial_dcid: Option<Vec<u8>>,
+
+    // Whether a server Initial packet was decrypted, which settles the Initial keys
+    #[serde(skip_serializing)]
+    pub server_initial_decrypted: bool,
+
     // Client buffer for multi-packet TLS messages
     #[serde(skip_serializing)]
     pub client_map: BTreeMap<usize, Vec<u8>>,
@@ -82,12 +90,21 @@ pub struct QuicConn {
     #[serde(skip_serializing)]
     pub client_buffer: Vec<u8>,
 
+    // Bytes of the client's Initial CRYPTO stream already parsed and dropped from
+    // `client_buffer`, which holds the stream from this offset on
+    #[serde(skip_serializing)]
+    pub client_crypto_offset: usize,
+
     // Server buffer for multi-packet TLS messages
     #[serde(skip_serializing)]
     pub server_map: BTreeMap<usize, Vec<u8>>,
 
     #[serde(skip_serializing)]
     pub server_buffer: Vec<u8>,
+
+    // As `client_crypto_offset`, for the server
+    #[serde(skip_serializing)]
+    pub server_crypto_offset: usize,
 }
 
 /// Parsed Quic Packet contents

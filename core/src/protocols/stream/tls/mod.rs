@@ -20,8 +20,16 @@ const GREASE_TABLE: &[u16] = &[
 pub struct Tls {
     /// ClientHello message.
     pub client_hello: Option<ClientHello>,
-    /// ServerHello message.
+    /// ServerHello message. A HelloRetryRequest is not one: it is kept in `hello_retry_request`,
+    /// and this holds the ServerHello that follows it.
     pub server_hello: Option<ServerHello>,
+    /// HelloRetryRequest message (TLS 1.3), if the server sent one. Its `key_share`, if any,
+    /// holds the group the server asked the client to send a key share for, with empty
+    /// `kx_data`.
+    pub hello_retry_request: Option<ServerHello>,
+    /// The client's second ClientHello (TLS 1.3): its answer to `hello_retry_request`, with a
+    /// key share for the group the server asked for. `client_hello` remains the first one.
+    pub second_client_hello: Option<ClientHello>,
 
     /// Server Certificate chain.
     pub server_certificates: Vec<Certificate>,
@@ -50,6 +58,10 @@ pub struct Tls {
     /// TLS state.
     #[serde(skip)]
     state: TlsState,
+    /// The state before the server's HelloRetryRequest, while the state machine is paused
+    /// between it and the ServerHello (see `Tls::parse_message_level`).
+    #[serde(skip)]
+    state_before_hello_retry: Option<TlsState>,
     /// Set once the first record of the client's TCP stream has been parsed, or its first bytes
     /// did not parse as a record. A ClientHello is only taken from that first record.
     #[serde(skip)]

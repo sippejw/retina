@@ -81,4 +81,14 @@ mlx5 = []
 # whose server sends its ServerHello before a ClientHello was parsed (part of
 # the ClientHello was not captured) also finishes then, without a ClientHello.
 client_hello_done = []
+# Finish a QUIC/TLS session as soon as the server's ServerHello has been parsed,
+# delivering it immediately and dropping per-connection parser state; the
+# delivered session then holds the client's first ClientHello, the ServerHello
+# and, if the server sent one, the HelloRetryRequest before it and the client's
+# second ClientHello answering it (a HelloRetryRequest does not finish the
+# session), but nothing the server sends after its ServerHello
+# (certificates, a TLS 1.2 ServerKeyExchange). A session whose server never
+# answers is delivered when the connection ends. Mutually exclusive with
+# client_hello_done, which finishes sessions before any ServerHello.
+server_hello_done = []
 default = []
