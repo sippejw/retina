@@ -120,6 +120,11 @@ fn main() {
     let bindings = builder
         .header(headers_file.to_str().unwrap())
         .clang_macro_fallback()
+        // The fallback compiles its scratch files in the current directory by default: this
+        // crate's directory, shared when retina-core is built twice at once (for the target, and
+        // for the host as a dependency of retina-filtergen), and then one build can lose the
+        // macro-defined constants (RTE_ETH_RSS_*)
+        .clang_macro_fallback_build_dir(out_dir)
         // mark as opaque per bindgen bug on packed+aligned structs:
         // https://github.com/rust-lang/rust-bindgen/issues/1538
         .opaque_type(r"rte_arp_ipv4|rte_arp_hdr")
