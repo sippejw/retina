@@ -251,7 +251,11 @@ impl QuicTransportParameters {
                         }
                     }
                     Ok(TransportParameterId::StatelessResetToken) => {
-                        TransportParameter::StatelessResetToken(parameter_value.try_into().unwrap())
+                        TransportParameter::StatelessResetToken(
+                            parameter_value
+                                .try_into()
+                                .map_err(|_| QuicError::QTPParseError)?,
+                        )
                     }
                     Ok(TransportParameterId::MaxUdpPayloadSize) => {
                         TransportParameter::MaxUdpPayloadSize {
@@ -309,7 +313,7 @@ impl QuicTransportParameters {
                         TransportParameter::DisableActiveMigration
                     }
                     Ok(TransportParameterId::PreferredAddress) => {
-                        todo!("Parse Preferred address")
+                        Self::preferred_address(parameter_value)?
                     }
                     Ok(TransportParameterId::ActiveConnectionIdLimit) => {
                         TransportParameter::ActiveConnectionIdLimit {
@@ -324,16 +328,18 @@ impl QuicTransportParameters {
                         TransportParameter::RetrySourceConnectionId(parameter_value.to_vec())
                     }
                     Ok(TransportParameterId::VersionInformation) => {
+                        // A chosen version and any number of available
+                        // versions, 4 bytes each (RFC 9368 §3)
+                        if parameter_value.is_empty() || parameter_value.len() % 4 != 0 {
+                            return Err(QuicError::QTPParseError);
+                        }
+                        let versions = parameter_value
+                            .chunks_exact(4)
+                            .map(|v| u32::from_be_bytes([v[0], v[1], v[2], v[3]]))
+                            .collect::<Vec<u32>>();
                         TransportParameter::VersionInformation {
-                            chosen_version:  u32::from_be_bytes(
-                            parameter_value[0..4].try_into().expect("Invalid version length"),
-                        ),
-                            supported_versions: parameter_value[4..]
-                            .chunks(4)
-                            .map(|chunk| u32::from_be_bytes(
-                                chunk.try_into().expect("Invalid version length"),
-                            ))
-                            .collect::<Vec<u32>>(),
+                            chosen_version: versions[0],
+                            supported_versions: versions[1..].to_vec(),
                         }
                     }
                     Ok(TransportParameterId::MaxDatagramFrameSize) => {
@@ -365,11 +371,171 @@ impl QuicTransportParameters {
     }
 
     // Parses the parameter ID, parameter length, and parameter value(s) from the given data slice.
+    // The parameters come straight off the wire, so a length running past the
+    // end of the data is an error (this is called on DPDK's RX cores, where a
+    // panic aborts the process).
     fn parse_parameter(data: &[u8]) -> Result<(u64, &[u8], &[u8]), QuicError> {
         let (parameter_id, data) = var_int(data)?;
         let (parameter_len, data) = var_int(data)?;
-        let parameter_value = &data[..parameter_len as usize];
-        let rest = &data[parameter_len as usize..];
+        let parameter_len = match usize::try_from(parameter_len) {
+            Ok(len) if len <= data.len() => len,
+            _ => return Err(QuicError::QTPParseError),
+        };
+        let (parameter_value, rest) = data.split_at(parameter_len);
         Ok((parameter_id, parameter_value, rest))
+    }
+
+    // Parses a preferred_address value (RFC 9000 §18.2): IPv4 address and
+    // port, IPv6 address and port, a connection ID with its 1-byte length, and
+    // a 16-byte stateless reset token.
+    fn preferred_address(value: &[u8]) -> Result<TransportParameter, QuicError> {
+        const FIXED: usize = 4 + 2 + 16 + 2 + 1;
+        let connection_id_len = match value.get(FIXED - 1) {
+            Some(&len) => len as usize,
+            None => return Err(QuicError::QTPParseError),
+        };
+        if value.len() != FIXED + connection_id_len + 16 {
+            return Err(QuicError::QTPParseError);
+        }
+        let token_start = FIXED + connection_id_len;
+        Ok(TransportParameter::PreferredAddress {
+            ipv4_address: u32::from_be_bytes([value[0], value[1], value[2], value[3]]),
+            ipv4_port: u16::from_be_bytes([value[4], value[5]]),
+            ipv6_address: value[6..22]
+                .try_into()
+                .map_err(|_| QuicError::QTPParseError)?,
+            ipv6_port: u16::from_be_bytes([value[22], value[23]]),
+            connection_id: value[FIXED..token_start].to_vec(),
+            stateless_reset_token: value[token_start..]
+                .try_into()
+                .map_err(|_| QuicError::QTPParseError)?,
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn parse(data: &[u8]) -> Result<QuicTransportParameters, QuicError> {
+        QuicTransportParameters::new(data.to_vec())
+    }
+
+    fn rejected(data: &[u8]) -> bool {
+        matches!(parse(data), Err(QuicError::QTPParseError))
+    }
+
+    #[test]
+    fn well_formed_parameters_parse() {
+        // max_idle_timeout = 100, initial_source_connection_id = aabb, a GREASE
+        // parameter (27) with no value, and version_information choosing v1
+        // with v1 and v2 available
+        let data = [
+            0x01, 0x02, 0x40, 0x64, //
+            0x0f, 0x02, 0xaa, 0xbb, //
+            0x1b, 0x00, //
+            0x11, 0x0c, 0, 0, 0, 1, 0, 0, 0, 1, 0x6b, 0x33, 0x43, 0xcf,
+        ];
+        let parameters = parse(&data).unwrap().parameters;
+        assert_eq!(parameters.len(), 4);
+        assert!(matches!(
+            parameters[0],
+            TransportParameter::MaxIdleTimeout {
+                max_idle_timeout: 100,
+                ..
+            }
+        ));
+        assert!(matches!(
+            &parameters[1],
+            TransportParameter::InitialSourceConnectionId(id) if id == &[0xaa, 0xbb]
+        ));
+        assert!(matches!(
+            parameters[2],
+            TransportParameter::ParameterGrease { id: 27, .. }
+        ));
+        assert!(matches!(
+            &parameters[3],
+            TransportParameter::VersionInformation { chosen_version: 1, supported_versions }
+                if supported_versions == &[1, 0x6b3343cf]
+        ));
+    }
+
+    #[test]
+    fn a_length_past_the_end_is_an_error() {
+        // The value claims 8 bytes but 2 follow: this used to panic
+        assert!(rejected(&[0x01, 0x08, 0x40, 0x64]));
+        // The same after a good parameter, and with a length beyond any buffer
+        assert!(rejected(&[0x0f, 0x01, 0xaa, 0x01, 0x80, 0x10, 0x00, 0x00]));
+        assert!(rejected(&[
+            0x0f, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xaa
+        ]));
+        // A truncated ID or length is an error too
+        assert!(parse(&[0x40]).is_err());
+        assert!(parse(&[0x01]).is_err());
+    }
+
+    #[test]
+    fn stateless_reset_token_needs_16_bytes() {
+        let mut data = vec![0x02, 0x10];
+        data.extend(1..=16u8);
+        assert!(matches!(
+            parse(&data).unwrap().parameters[0],
+            TransportParameter::StatelessResetToken(token) if token[15] == 16
+        ));
+        assert!(rejected(&[0x02, 0x03, 1, 2, 3]));
+    }
+
+    #[test]
+    fn version_information_needs_whole_versions() {
+        assert!(rejected(&[0x11, 0x00]));
+        assert!(rejected(&[0x11, 0x02, 0, 0]));
+        assert!(rejected(&[0x11, 0x06, 0, 0, 0, 1, 0, 0]));
+        assert!(matches!(
+            parse(&[0x11, 0x04, 0, 0, 0, 1]).unwrap().parameters[0],
+            TransportParameter::VersionInformation { chosen_version: 1, ref supported_versions }
+                if supported_versions.is_empty()
+        ));
+    }
+
+    #[test]
+    fn preferred_address_parses() {
+        let mut value = vec![192, 0, 2, 1, 0x01, 0xbb];
+        value.extend([0x20, 0x01, 0x0d, 0xb8]);
+        value.extend([0; 11]);
+        value.push(1);
+        value.extend([0x01, 0xbb, 3, 0xc1, 0xc2, 0xc3]);
+        value.extend([0x77; 16]);
+        let mut data = vec![0x0d, value.len() as u8];
+        data.extend(&value);
+        match &parse(&data).unwrap().parameters[0] {
+            TransportParameter::PreferredAddress {
+                ipv4_address,
+                ipv4_port,
+                ipv6_address,
+                ipv6_port,
+                connection_id,
+                stateless_reset_token,
+            } => {
+                assert_eq!(*ipv4_address, 0xc0000201);
+                assert_eq!(*ipv4_port, 443);
+                assert_eq!(ipv6_address[..4], [0x20, 0x01, 0x0d, 0xb8]);
+                assert_eq!(ipv6_address[15], 1);
+                assert_eq!(*ipv6_port, 443);
+                assert_eq!(connection_id, &[0xc1, 0xc2, 0xc3]);
+                assert_eq!(stateless_reset_token, &[0x77; 16]);
+            }
+            p => panic!("not a preferred address: {:?}", p),
+        }
+        // A connection ID longer than what follows, or a short token
+        let mut long_cid = data.clone();
+        long_cid[2 + 24] = 30;
+        assert!(rejected(&long_cid));
+        let short = [
+            &[0x0d, (value.len() - 1) as u8][..],
+            &value[..value.len() - 1],
+        ]
+        .concat();
+        assert!(rejected(&short));
+        assert!(rejected(&[0x0d, 0x03, 1, 2, 3]));
     }
 }
